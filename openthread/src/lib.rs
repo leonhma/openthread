@@ -8,6 +8,7 @@
 use core::cell::{RefCell, RefMut};
 use core::ffi::c_void;
 use core::future::poll_fn;
+use core::iter::Filter;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::net::{Ipv6Addr, SocketAddrV6};
@@ -78,7 +79,130 @@ use sys::{
     otPlatRadioTxDone, otPlatRadioTxStarted, otRadioCaps, otRadioFrame, otSetStateChangedCallback,
     otTaskletsProcess, otThreadGetDeviceRole, otThreadGetExtendedPanId, otThreadSetEnabled,
     OT_RADIO_CAPS_ACK_TIMEOUT, OT_RADIO_FRAME_MAX_SIZE,
+    otThreadGetNextNeighborInfo, OT_NEIGHBOR_INFO_ITERATOR_INIT,
+    otNeighborInfo, otNeighborInfoIterator,
+    otThreadGetParentInfo, otRouterInfo,
+    otThreadGetLeaderWeight, otThreadGetPartitionId,
+    otLeaderData, otThreadGetLeaderData,
+    otError_OT_ERROR_DETACHED,
 };
+
+/// A snapshot of Thread Leader Data.
+///
+/// This corresponds to the OpenThread `otLeaderData` struct.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct LeaderData {
+    pub partition_id: u32,
+    pub weighting: u8,
+    pub data_version: u8,
+    pub stable_data_version: u8,
+    pub leader_router_id: u8,
+}
+
+/// A snapshot of a Thread Neighbor Table entry.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct NeighborInfo {
+    pub ext_address: [u8; 8],
+    pub rloc16: u16,
+    pub age: u32,
+    pub connection_time: u32,
+    pub link_frame_counter: u32,
+    pub mle_frame_counter: u32,
+    pub link_quality_in: u8,
+    pub average_rssi: i8,
+    pub last_rssi: i8,
+    pub link_margin: u8,
+    pub frame_error_rate: u8,
+    pub message_error_rate: u8,
+    pub version: u16,
+    pub rx_on_when_idle: bool,
+    pub full_thread_device: bool,
+    pub full_network_data: bool,
+    pub is_child: bool,
+}
+
+/// A snapshot of a Thread Router Table entry.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct RouterInfo {
+    pub allocated: bool,
+    pub ext_address: [u8; 8],
+    pub rloc16: u16,
+    pub router_id: u8,
+    pub next_hop: u8,
+    pub path_cost: u8,
+    pub link_quality_in: u8,
+    pub link_quality_out: u8,
+    pub age: u8,
+    pub version: u8,
+    pub link_established: bool,
+    pub csl_clock_accuracy: u8,
+    pub csl_uncertainty: u8,
+}
+
+// Neighbor/Router table getters are implemented on the main `impl<'a> OpenThread<'a>` block further below.
+
+/// Iterator over the Thread Neighbor Table.
+///
+/// This is a lightweight, no-allocation wrapper around OpenThread's
+/// `otThreadGetNextNeighborInfo()` iterator API.
+pub struct NeighborTableIter<'a> {
+    ctx: OtContext<'a>,
+    iter: otNeighborInfoIterator,
+}
+
+impl<'a> NeighborTableIter<'a> {
+    fn new(parent: &'a OpenThread<'_>) -> Self {
+        let ctx = parent.activate();
+        Self {
+            ctx,
+            iter: OT_NEIGHBOR_INFO_ITERATOR_INIT as otNeighborInfoIterator,
+        }
+    }
+}
+
+impl Iterator for NeighborTableIter<'_> {
+    type Item = Result<NeighborInfo, OtError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let state = self.ctx.state();
+        let instance = state.ot.instance;
+
+        let mut info = core::mem::MaybeUninit::<otNeighborInfo>::uninit();
+        let err = unsafe { otThreadGetNextNeighborInfo(instance, &mut self.iter, info.as_mut_ptr()) };
+
+        if err == otError_OT_ERROR_NOT_FOUND {
+            return None;
+        }
+
+        if let Err(e) = ot!(err) {
+            return Some(Err(e));
+        }
+
+        let info = unsafe { info.assume_init() };
+        Some(Ok(NeighborInfo {
+            ext_address: info.mExtAddress.m8,
+            rloc16: info.mRloc16,
+            age: info.mAge,
+            connection_time: info.mConnectionTime,
+            link_frame_counter: info.mLinkFrameCounter,
+            mle_frame_counter: info.mMleFrameCounter,
+            link_quality_in: info.mLinkQualityIn,
+            average_rssi: info.mAverageRssi,
+            last_rssi: info.mLastRssi,
+            link_margin: info.mLinkMargin,
+            frame_error_rate: info.mFrameErrorRate as u8, // sys bindings may expose this as u16
+            message_error_rate: info.mMessageErrorRate as u8, // sys bindings may expose this as u16
+            version: info.mVersion,
+            rx_on_when_idle: info.mRxOnWhenIdle(),
+            full_thread_device: info.mFullThreadDevice(),
+            full_network_data: info.mFullNetworkData(),
+            is_child: info.mIsChild(),
+        }))
+    }
+}
 
 /// A newtype wrapper over the native OpenThread error type (`otError`).
 ///
@@ -194,6 +318,108 @@ impl<'a> OpenThread<'a> {
         this.init()?;
 
         Ok(this)
+    }
+
+    /// Iterate the Thread Neighbor Table.
+    ///
+    /// This yields entries one-by-one without allocating. Each item is a snapshot (`NeighborInfo`).
+    ///
+    /// The iterator borrows `self` and keeps the OT active state for the duration of iteration.
+    pub fn neighbor_table(&self) -> NeighborTableIter<'_> {
+        NeighborTableIter::new(self)
+    }
+
+    /// Returns diagnostic information about the current parent router (when attached as a child).
+    ///
+    /// This is the only `otRouterInfo` accessor available in the current `openthread-sys` bindings.
+    pub fn get_parent_router_info(&self) -> Result<Option<RouterInfo>, OtError> {
+        let mut ctx = self.activate();
+        let state = ctx.state();
+        let instance = state.ot.instance;
+
+        let mut info = core::mem::MaybeUninit::<otRouterInfo>::uninit();
+        let err = unsafe { otThreadGetParentInfo(instance, info.as_mut_ptr()) };
+
+        if err == otError_OT_ERROR_NOT_FOUND {
+            return Ok(None);
+        }
+
+        ot!(err)?;
+        let info = unsafe { info.assume_init() };
+
+        Ok(Some(RouterInfo {
+            allocated: info.mAllocated(),
+            ext_address: info.mExtAddress.m8,
+            rloc16: info.mRloc16,
+            router_id: info.mRouterId,
+            next_hop: info.mNextHop,
+            path_cost: info.mPathCost,
+            link_quality_in: info.mLinkQualityIn,
+            link_quality_out: info.mLinkQualityOut,
+            age: info.mAge,
+            version: info.mVersion,
+            link_established: info.mLinkEstablished(),
+            csl_clock_accuracy: info.mCslClockAccuracy,
+            csl_uncertainty: info.mCslUncertainty,
+        }))
+    }
+
+    /// Returns the current Thread Partition ID.
+    ///
+    /// OpenThread returns a `u32` partition id. When not attached, the value is still defined,
+    /// but may not be meaningful - callers typically gate this on `DeviceRole::is_connected()`.
+    pub fn partition_id(&self) -> u32 {
+        let mut ctx = self.activate();
+        let state = ctx.state();
+        unsafe { otThreadGetPartitionId(state.ot.instance) }
+    }
+
+    /// Returns the current Thread Leader Weight.
+    ///
+    /// This is the weight used in leader election.
+    pub fn leader_weight(&self) -> u8 {
+        let mut ctx = self.activate();
+        let state = ctx.state();
+        unsafe { otThreadGetLeaderWeight(state.ot.instance) }
+    }
+
+    /// Returns the current Thread Leader Data (partition id, weighting, and data versions).
+    ///
+    /// When the device is not attached, OpenThread returns `OT_ERROR_DETACHED`; in that case we
+    /// return `Ok(None)`.
+    pub fn leader_data(&self) -> Result<Option<LeaderData>, OtError> {
+        let mut ctx = self.activate();
+        let state = ctx.state();
+
+        let mut data = MaybeUninit::<otLeaderData>::uninit();
+        let err = unsafe { otThreadGetLeaderData(state.ot.instance, data.as_mut_ptr()) };
+
+        if err == otError_OT_ERROR_DETACHED {
+            return Ok(None);
+        }
+
+        ot!(err)?;
+        let data = unsafe { data.assume_init() };
+
+        Ok(Some(LeaderData {
+            partition_id: data.mPartitionId,
+            weighting: data.mWeighting,
+            data_version: data.mDataVersion,
+            stable_data_version: data.mStableDataVersion,
+            leader_router_id: data.mLeaderRouterId,
+        }))
+    }
+
+    /// Returns a snapshot of routers as seen from OpenThread.
+    ///
+    /// Note: This build of `openthread-sys` does not expose `otThreadGetRouterInfo()`/`otThreadGetMaxRouterId()`.
+    /// As an alternative, this method derives router entries from the Neighbor Table by filtering neighbors that are
+    /// not children (`mIsChild == false`).
+    pub fn get_router_table(&self) -> Filter<NeighborTableIter<'_>, fn(&Result<NeighborInfo, OtError>) -> bool> {
+        self.neighbor_table().filter(|res| match res {
+            Ok(info) => !info.is_child,
+            Err(_) => true, // propagate errors
+        })
     }
 
     /// Create a new OpenThread instance with support for native OpenThread UDP sockets.

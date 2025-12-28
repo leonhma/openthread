@@ -3,17 +3,18 @@
 //! Basically, a way to configure the Thread network settings.
 
 use crate::sys::{
-    otDatasetParseTlvs, otDatasetSetActive, otDatasetSetActiveTlvs, otDatasetSetPending,
-    otDatasetSetPendingTlvs, otError_OT_ERROR_INVALID_ARGS, otError_OT_ERROR_NO_BUFS,
-    otExtendedPanId, otMeshLocalPrefix, otNetworkKey, otOperationalDataset,
-    otOperationalDatasetTlvs, otPskc, otTimestamp,
+    otDatasetGetActive, otDatasetGetActiveTlvs, otDatasetParseTlvs, otDatasetSetActive,
+    otDatasetSetActiveTlvs, otDatasetSetPending, otDatasetSetPendingTlvs,
+    otError_OT_ERROR_INVALID_ARGS, otError_OT_ERROR_NO_BUFS, otError_OT_ERROR_NOT_FOUND,
+    otExtendedPanId, otMeshLocalPrefix, otNetworkKey, otOperationalDataset, otOperationalDatasetTlvs,
+    otPskc, otTimestamp,
 };
 use crate::{ot, OpenThread, OtActiveState, OtError};
 
 /// Active or Pending Operational Dataset
 #[derive(Debug, Clone, Default, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct OperationalDataset<'a> {
+pub struct OperationalDataset {
     /// Active Timestamp
     pub active_timestamp: Option<ThreadTimestamp>,
     /// Pending Timestamp
@@ -21,7 +22,7 @@ pub struct OperationalDataset<'a> {
     /// Network Key
     pub network_key: Option<[u8; 16]>,
     /// Network name
-    pub network_name: Option<&'a str>,
+    pub network_name: Option<heapless::String<16>>,
     /// Extended PAN ID
     pub extended_pan_id: Option<[u8; 8]>,
     /// Mesh Local Prefix
@@ -40,7 +41,75 @@ pub struct OperationalDataset<'a> {
     pub channel_mask: Option<u32>,
 }
 
-impl OperationalDataset<'_> {
+impl OperationalDataset {
+    /// Convert a raw OpenThread `otOperationalDataset` into the ergonomic `OperationalDataset` view.
+    ///
+    pub(crate) fn from_raw(raw: &otOperationalDataset) -> OperationalDataset {
+        let network_name = raw.mComponents.mIsNetworkNamePresent().then(|| {
+            let bytes = &raw.mNetworkName.m8;
+            let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+
+            // Network name is expected to be UTF-8 (typically ASCII). If it's not, treat it as absent.
+            let s = core::str::from_utf8(&bytes[..len]).ok()?;
+            let mut out: heapless::String<16> = heapless::String::new();
+            out.push_str(s).ok()?;
+            Some(out)
+        });
+
+    OperationalDataset {
+            active_timestamp: raw
+                .mComponents
+                .mIsActiveTimestampPresent()
+                .then_some(ThreadTimestamp {
+                    seconds: raw.mActiveTimestamp.mSeconds,
+                    ticks: raw.mActiveTimestamp.mTicks,
+                    authoritative: raw.mActiveTimestamp.mAuthoritative,
+                }),
+            pending_timestamp: raw
+                .mComponents
+                .mIsPendingTimestampPresent()
+                .then_some(ThreadTimestamp {
+                    seconds: raw.mPendingTimestamp.mSeconds,
+                    ticks: raw.mPendingTimestamp.mTicks,
+                    authoritative: raw.mPendingTimestamp.mAuthoritative,
+                }),
+            network_key: raw.mComponents.mIsNetworkKeyPresent().then_some(raw.mNetworkKey.m8),
+            network_name: network_name.flatten(),
+            extended_pan_id: raw
+                .mComponents
+                .mIsExtendedPanIdPresent()
+                .then_some(raw.mExtendedPanId.m8),
+            mesh_local_prefix: raw
+                .mComponents
+                .mIsMeshLocalPrefixPresent()
+                .then_some(raw.mMeshLocalPrefix.m8),
+            delay: raw.mComponents.mIsDelayPresent().then_some(raw.mDelay),
+            pan_id: raw.mComponents.mIsPanIdPresent().then_some(raw.mPanId),
+            channel: raw.mComponents.mIsChannelPresent().then_some(raw.mChannel),
+            pskc: raw.mComponents.mIsPskcPresent().then_some(raw.mPskc.m8),
+            security_policy: raw.mComponents.mIsSecurityPolicyPresent().then_some(SecurityPolicy {
+                rotation_time: raw.mSecurityPolicy.mRotationTime,
+                autonomous_enrollment_enabled: raw.mSecurityPolicy.mAutonomousEnrollmentEnabled(),
+                commercial_commissioning_enabled: raw
+                    .mSecurityPolicy
+                    .mCommercialCommissioningEnabled(),
+                external_commissioning_enabled: raw
+                    .mSecurityPolicy
+                    .mExternalCommissioningEnabled(),
+                native_commissioning_enabled: raw.mSecurityPolicy.mNativeCommissioningEnabled(),
+                network_key_provisioning_enabled: raw
+                    .mSecurityPolicy
+                    .mNetworkKeyProvisioningEnabled(),
+                non_ccm_routers_enabled: raw.mSecurityPolicy.mNonCcmRoutersEnabled(),
+                obtain_network_key_enabled: raw.mSecurityPolicy.mObtainNetworkKeyEnabled(),
+                routers_enabled: raw.mSecurityPolicy.mRoutersEnabled(),
+                toble_link_enabled: raw.mSecurityPolicy.mTobleLinkEnabled(),
+                version_threshold_for_routing: raw.mSecurityPolicy.mVersionThresholdForRouting(),
+            }),
+            channel_mask: raw.mComponents.mIsChannelMaskPresent().then_some(raw.mChannelMask),
+        }
+    }
+
     /// Store the dataset in the format the `OpenThread` C library expects.
     ///
     /// Arguments:
@@ -92,7 +161,7 @@ impl OperationalDataset<'_> {
             network_key_present = true;
         }
 
-        if let Some(network_name) = dataset.network_name {
+        if let Some(network_name) = dataset.network_name.as_deref() {
             let src = network_name.as_bytes();
             let dst = &mut raw_dataset.mNetworkName.m8;
 
@@ -241,6 +310,37 @@ pub struct SecurityPolicy {
     pub version_threshold_for_routing: u8,
 }
 
+impl SecurityPolicy {
+    /// Returns the OpenThread security policy flags bitmask.
+    ///
+    /// This is useful when interfacing with APIs that represent policy as a `u16` bit-field.
+    ///
+    /// Bit mapping matches OpenThread's `otSecurityPolicy` bitfield layout:
+    /// - bit0: obtain_network_key_enabled
+    /// - bit1: native_commissioning_enabled
+    /// - bit2: routers_enabled
+    /// - bit3: external_commissioning_enabled
+    /// - bit4: commercial_commissioning_enabled
+    /// - bit5: autonomous_enrollment_enabled
+    /// - bit6: network_key_provisioning_enabled
+    /// - bit7: toble_link_enabled
+    /// - bit8: non_ccm_routers_enabled
+    /// (Version threshold for routing is stored separately as a 3-bit field.)
+    pub fn flags(&self) -> u16 {
+        let mut f: u16 = 0;
+        f |= (self.obtain_network_key_enabled as u16) << 0;
+        f |= (self.native_commissioning_enabled as u16) << 1;
+        f |= (self.routers_enabled as u16) << 2;
+        f |= (self.external_commissioning_enabled as u16) << 3;
+        f |= (self.commercial_commissioning_enabled as u16) << 4;
+        f |= (self.autonomous_enrollment_enabled as u16) << 5;
+        f |= (self.network_key_provisioning_enabled as u16) << 6;
+        f |= (self.toble_link_enabled as u16) << 7;
+        f |= (self.non_ccm_routers_enabled as u16) << 8;
+        f
+    }
+}
+
 /// Thread Dataset timestamp
 // TODO: Do we need both "seconds" and "ticks"? Revisit this later.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -273,7 +373,7 @@ impl OpenThread<'_> {
     ///
     /// Arguments:
     /// - `dataset`: A reference to the new dataset to be set.
-    pub fn set_active_dataset(&self, dataset: &OperationalDataset<'_>) -> Result<(), OtError> {
+    pub fn set_active_dataset(&self, dataset: &OperationalDataset) -> Result<(), OtError> {
         let mut ot = self.activate();
         let state = ot.state();
 
@@ -281,6 +381,50 @@ impl OpenThread<'_> {
 
         ot!(unsafe { otDatasetSetActive(state.ot.instance, &state.ot.dataset_resources.dataset) })
     }
+
+    /// Get the *Active Operational Dataset* from the OpenThread stack.
+    ///
+    /// This queries OpenThread for the current active dataset and converts it into this crate's
+    /// ergonomic `OperationalDataset` view.
+    ///
+    /// Returns `Ok(None)` when OpenThread reports that no active dataset is present.
+    pub fn get_active_dataset(&self) -> Result<Option<OperationalDataset>, OtError> {
+        let mut ot = self.activate();
+        let state = ot.state();
+        let instance = state.ot.instance;
+        let resources = &mut state.ot.dataset_resources;
+
+        // Fill `resources.dataset` with the active dataset as understood by OpenThread.
+        match unsafe { otDatasetGetActive(instance, &mut resources.dataset) } {
+            err if err == otError_OT_ERROR_NOT_FOUND => return Ok(None),
+            err => ot!(err)?,
+        }
+
+        Ok(Some(OperationalDataset::from_raw(&resources.dataset)))
+    }
+
+    /// Get the *Active Operational Dataset* in Thread TLV format.
+    ///
+    /// Returns `Ok(None)` when OpenThread reports that no active dataset is present.
+    pub fn get_active_dataset_tlvs(&self) -> Result<Option<heapless::Vec<u8, 256>>, OtError> {
+        let mut ot = self.activate();
+        let state = ot.state();
+        let instance = state.ot.instance;
+        let resources = &mut state.ot.dataset_resources;
+
+        match unsafe { otDatasetGetActiveTlvs(instance, &mut resources.dataset_tlv) } {
+            err if err == otError_OT_ERROR_NOT_FOUND => return Ok(None),
+            err => ot!(err)?,
+        }
+
+        let len = resources.dataset_tlv.mLength as usize;
+        let mut out: heapless::Vec<u8, 256> = heapless::Vec::new();
+        // OpenThread max dataset TLVs is typically <= 254 bytes; keep a conservative fixed cap.
+        out.extend_from_slice(&resources.dataset_tlv.mTlvs[..len])
+            .map_err(|_| OtError::new(otError_OT_ERROR_NO_BUFS))?;
+        Ok(Some(out))
+    }
+
 
     /// Set a new active dataset in the OpenThread stack.
     ///
@@ -320,7 +464,7 @@ impl OpenThread<'_> {
     ///
     /// Arguments:
     /// - `dataset`: A reference to the new dataset to be set.
-    pub fn set_pending_dataset(&self, dataset: &OperationalDataset<'_>) -> Result<(), OtError> {
+    pub fn set_pending_dataset(&self, dataset: &OperationalDataset) -> Result<(), OtError> {
         let mut ot = self.activate();
         let state = ot.state();
 
